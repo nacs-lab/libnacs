@@ -2176,7 +2176,7 @@ void BCGen::emit_dma(const void *data) const
     // of the instructions.
     auto emit_ttl = [&] (const DMAGroup &group) {
         uint32_t changes[NUM_TTL_BANKS] = {};
-        for (int bank = 0; bank < NUM_TTL_BANKS; bank++) {
+        for (int bank = 0; bank < int(nmasks); bank++) {
             if (!((group.ttl_set >> bank) & 1))
                 continue;
             auto mask = masks[bank];
@@ -2210,7 +2210,8 @@ void BCGen::emit_dma(const void *data) const
         Choice choices[nhalfs][4];
         int halfs[nhalfs];
         int nchanged = 0;
-        for (int half = 0; half < nhalfs; half++) {
+        // Only the banks in the TTL mask can be used.
+        for (int half = 0; half < int(nmasks * 2); half++) {
             auto change = uint16_t(changes[half / 2] >> ((half % 2) * 16));
             if (!change)
                 continue;
@@ -2264,56 +2265,69 @@ void BCGen::emit_dma(const void *data) const
                 state = s;
             }
         }
-        // Back track
-        std::vector<uint8_t> sub16, sub8, sub4;
-        for (int idx = nchanged - 1; idx >= 0; idx--) {
-            auto &choice = choices[idx][state];
-            auto half = halfs[idx];
-            state = choice.prev_state;
-            if (choice.opt & 1) {
-                sub16.push_back(uint8_t(half));
-                continue;
-            }
-            auto change = uint16_t(changes[half / 2] >> ((half % 2) * 16));
-            for (int i = 0; i < 2; i++) {
-                auto byte = (change >> (i * 8)) & 0xff;
-                if (!byte)
-                    continue;
-                if ((choice.opt >> (i + 1)) & 1) {
-                    sub8.push_back(uint8_t(half * 2 + i));
-                    continue;
-                }
-                for (int j = 0; j < 2; j++) {
-                    if ((byte >> (j * 4)) & 0xf) {
-                        sub4.push_back(uint8_t(half * 4 + i * 2 + j));
-                    }
-                }
-            }
-        }
-        assert(state == 0);
         auto sub_val = [&] (int idx, int width) {
             auto per_bank = 32 / width;
             auto val = ttl_hw[idx / per_bank] >> ((idx % per_bank) * width);
             return width == 32 ? val : (val & ((uint32_t(1) << width) - 1));
         };
-        // Emit in the order of the sub-banks.
-        std::reverse(sub16.begin(), sub16.end());
-        std::reverse(sub8.begin(), sub8.end());
-        std::reverse(sub4.begin(), sub4.end());
-        for (auto sub: sub4)
-            write(Inst_v0::TTLSet4(sub, uint8_t(sub_val(sub, 4))));
+        // Back track and emit the instructions (in the reverse order of the sub-banks).
+        // A 8-bit (16-bit) sub-bank waits in `pending8` (`pending16`)
+        // for the next one to share the instruction with.
+        int pending8 = -1;
+        int pending16 = -1;
+        auto emit8 = [&] (int sub, int sub2) {
+            write(Inst_v0::TTLSet16(uint8_t(sub), uint8_t(sub_val(sub, 8)),
+                                    uint8_t(sub2), uint8_t(sub_val(sub2, 8))));
+        };
+        auto emit16 = [&] (int sub, int sub2) {
+            write(Inst_v0::TTLSet32(uint8_t(sub), uint16_t(sub_val(sub, 16)),
+                                    uint8_t(sub2), uint16_t(sub_val(sub2, 16))));
+        };
+        for (int idx = nchanged - 1; idx >= 0; idx--) {
+            auto &choice = choices[idx][state];
+            auto half = halfs[idx];
+            state = choice.prev_state;
+            if (choice.opt & 1) {
+                if (pending16 < 0) {
+                    pending16 = half;
+                }
+                else {
+                    emit16(half, pending16);
+                    pending16 = -1;
+                }
+                continue;
+            }
+            auto change = uint16_t(changes[half / 2] >> ((half % 2) * 16));
+            for (int i = 1; i >= 0; i--) {
+                auto byte = (change >> (i * 8)) & 0xff;
+                if (!byte)
+                    continue;
+                auto sub8 = half * 2 + i;
+                if ((choice.opt >> (i + 1)) & 1) {
+                    if (pending8 < 0) {
+                        pending8 = sub8;
+                    }
+                    else {
+                        emit8(sub8, pending8);
+                        pending8 = -1;
+                    }
+                    continue;
+                }
+                for (int j = 1; j >= 0; j--) {
+                    if ((byte >> (j * 4)) & 0xf) {
+                        auto sub4 = sub8 * 2 + j;
+                        write(Inst_v0::TTLSet4(uint8_t(sub4), uint8_t(sub_val(sub4, 4))));
+                    }
+                }
+            }
+        }
+        assert(state == 0);
         // For an odd number of sub-banks, the last one is set twice
         // with the same value in the same instruction.
-        for (size_t i = 0; i < sub8.size(); i += 2) {
-            auto sub2 = i + 1 < sub8.size() ? sub8[i + 1] : sub8[i];
-            write(Inst_v0::TTLSet16(sub8[i], uint8_t(sub_val(sub8[i], 8)),
-                                    sub2, uint8_t(sub_val(sub2, 8))));
-        }
-        for (size_t i = 0; i < sub16.size(); i += 2) {
-            auto sub2 = i + 1 < sub16.size() ? sub16[i + 1] : sub16[i];
-            write(Inst_v0::TTLSet32(sub16[i], uint16_t(sub_val(sub16[i], 16)),
-                                    sub2, uint16_t(sub_val(sub2, 16))));
-        }
+        if (pending8 >= 0)
+            emit8(pending8, pending8);
+        if (pending16 >= 0)
+            emit16(pending16, pending16);
     };
     auto emit_outputs = [&] (const DMAGroup &group) {
         emit_ttl(group);
