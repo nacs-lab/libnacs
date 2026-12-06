@@ -394,8 +394,9 @@ NACS_EXPORT(seq) uint64_t total_time(std::span<const uint8_t> code, uint32_t ver
  * on TTL channel `start_ttl` (same as the bytecode, the values set before that
  * are at time 0). Use `-1` if there's no start trigger.
  * The DDS values are at the time they take effect, i.e. at the (rising) edge
- * of the FUD, computed using the DDS `timing`. The FUD is shared by all the DDS's
- * on the same bus. The DAC values are at the start of the output.
+ * of the FUD, computed using the DDS `timing`. A FUD only updates the DDS being written
+ * (the FUD line is gated by the chip select). The DAC values are at the start
+ * of the output.
  */
 std::pair<std::vector<uint64_t>,std::vector<double>>
 extract_values(std::span<const uint8_t> code, uint32_t version, ChnType type,

@@ -1653,18 +1653,23 @@ using DMAGroups = std::map<int64_t,DMAGroup>;
 // Schedule the outputs on a DDS bus or the DAC.
 //
 // The outputs are done in batches. A batch is a series of back-to-back writes on the bus
-// for any number of DDS's (DAC channels) on the bus. For the DDS's, only the last write
-// of the batch triggers the frequency update (FUD), which is shared by all the DDS's
-// on the bus, so that all the values written in the batch take effect at the same time,
-// i.e. at the (rising) edge of the FUD. We refer to this time as the time of the batch.
-// For the DAC (no FUD), the time of the batch is the start of the first write.
+// for a single DDS (or a single write for a DAC channel). For the DDS, only the last write
+// of the batch triggers the frequency update (FUD) so that all the values written
+// in the batch take effect at the same time, i.e. at the (rising) edge of the FUD.
+// The FUD line is shared by all the DDS's on the bus but it only updates the DDS
+// being written (it is gated by the chip select) so the DDS's must be updated
+// in different batches. We refer to the time of the FUD edge as the time of the batch.
+// For the DAC (no FUD), the time of the batch is the start of the write.
 //
 // * The values that must change at a specific time (pulses, start of ramps
 //   and end values of ramps) are written in a batch at exactly that time if possible
 //   (i.e. if the bus is available early enough) or as soon as possible otherwise.
+//   For multiple DDS's (DAC channels) changing at the same time, only the first one
+//   (in the order of the channel number) can be at the requested time and the others
+//   follow as soon as possible.
 // * The ramps are sampled (at the time of the batch) as fast as possible in the time
-//   between these batches without delaying them, with all the ramps on the bus
-//   in the same batch if possible.
+//   between these batches without delaying them, one DDS (DAC channel) at a time
+//   in a round-robin order.
 // * Only the 16-bit registers that are changed are written. Two registers in the same
 //   32-bit pair (frequency, or phase and amplitude) are written with a single 32-bit write.
 struct BCGen::DMABus {
@@ -1681,6 +1686,8 @@ struct BCGen::DMABus {
         // (frequency low, frequency high, phase, amplitude for the DDS).
         bool has_cur[4] = {false, false, false, false};
         uint16_t cur[4] = {0, 0, 0, 0};
+        // Lead time of the last batch of ramps.
+        int64_t ramp_lead = 0;
     };
     // A write to the hardware.
     struct Write {
@@ -1792,86 +1799,82 @@ struct BCGen::DMABus {
     }
     void finish_writes(std::vector<Write> &writes) const
     {
-        // Only the last write of the batch triggers the FUD (shared by all the DDS's
-        // on the bus) so that all the values are updated at the same time.
+        // Only the last write of the batch triggers the FUD so that all the values
+        // are updated at the same time.
         if (!is_dac() && !writes.empty()) {
             writes.back().fud = true;
         }
     }
 
-    // The upper bound of the lead time of the batch writing the slots in `sel`.
+    // The upper bound of the lead time of the batch writing the slots in `sel`
+    // (of the same unit).
     int64_t max_lead_time(const std::vector<unsigned> &sel)
     {
-        if (is_dac())
+        if (is_dac() || sel.empty())
             return 0;
         auto &writes = scratch_writes;
         writes.clear();
         const uint16_t vals[4] = {};
-        for (size_t i = 0; i < sel.size();) {
-            auto unit = sel[i] / unit_nslots;
-            uint8_t regs = 0;
-            for (; i < sel.size() && sel[i] / unit_nslots == unit; i++)
-                regs = uint8_t(regs | slot_regs(sel[i]));
-            add_writes(writes, unit, regs, vals);
-        }
+        uint8_t regs = 0;
+        for (auto s: sel)
+            regs = uint8_t(regs | slot_regs(s));
+        add_writes(writes, sel[0] / unit_nslots, regs, vals);
         finish_writes(writes);
         return lead_time(writes);
     }
 
-    // Compute the writes for the slots in `sel` (sorted) for the batch at time `t`.
-    // The ramps are sampled at `t` (the time of the DAC write for the DAC).
-    // The ramps that are not running at the sampling time are ignored.
+    // Compute the writes for the slots in `sel` (of the same unit)
+    // for the batch at time `t`.
+    // The ramps are sampled at `t` and the ones that are not running at `t` are ignored.
     void plan(std::vector<Write> &writes, const std::vector<unsigned> &sel,
               int64_t t, const void *data, const StreamBuffer &streambuffer)
     {
         writes.clear();
-        for (size_t i = 0; i < sel.size();) {
-            auto unit = sel[i] / unit_nslots;
-            auto &u = units[unit];
-            uint16_t vals[4] = {};
-            uint8_t regs = 0;
-            auto sample_t = t;
-            if (is_dac())
-                sample_t += int64_t(writes.size()) * (dma_dac_time + dma_dac_margin);
-            for (; i < sel.size() && sel[i] / unit_nslots == unit; i++) {
-                auto &slot = slots[sel[i]];
-                uint32_t val;
-                if (slot.has_pending) {
-                    val = slot.pending;
-                }
-                else if (slot.ramp && slot.ramp->time <= sample_t &&
-                         sample_t < slot.ramp->time + slot.ramp->len) {
-                    auto type = slot.ramp->chn_type;
-                    val = convert_value(type, slot.stream.compute(sample_t, data, retry_time,
-                                                                  streambuffer));
-                }
-                else {
-                    continue;
-                }
-                uint8_t slot_reg = slot_regs(sel[i]);
-                if (is_dac()) {
-                    vals[0] = uint16_t(val);
-                }
-                else if (slot_reg == 0x3) {
-                    vals[0] = uint16_t(val);
-                    vals[1] = uint16_t(val >> 16);
-                }
-                else if (slot_reg == 0x8) {
-                    // Only the lower 12 bits of the amplitude are used, same as the bytecode.
-                    vals[3] = uint16_t(val & 0xfff);
-                }
-                else {
-                    vals[2] = uint16_t(val);
-                }
-                for (unsigned reg = 0; reg < 4; reg++) {
-                    if (((slot_reg >> reg) & 1) &&
-                        (!u.has_cur[reg] || u.cur[reg] != vals[reg])) {
-                        regs = uint8_t(regs | (1 << reg));
-                    }
+        if (sel.empty())
+            return;
+        auto unit = sel[0] / unit_nslots;
+        auto &u = units[unit];
+        uint16_t vals[4] = {};
+        uint8_t regs = 0;
+        for (auto s: sel) {
+            assert(s / unit_nslots == unit);
+            auto &slot = slots[s];
+            uint32_t val;
+            if (slot.has_pending) {
+                val = slot.pending;
+            }
+            else if (slot.ramp && slot.ramp->time <= t &&
+                     t < slot.ramp->time + slot.ramp->len) {
+                auto type = slot.ramp->chn_type;
+                val = convert_value(type, slot.stream.compute(t, data, retry_time,
+                                                              streambuffer));
+            }
+            else {
+                continue;
+            }
+            uint8_t slot_reg = slot_regs(s);
+            if (is_dac()) {
+                vals[0] = uint16_t(val);
+            }
+            else if (slot_reg == 0x3) {
+                vals[0] = uint16_t(val);
+                vals[1] = uint16_t(val >> 16);
+            }
+            else if (slot_reg == 0x8) {
+                // Only the lower 12 bits of the amplitude are used, same as the bytecode.
+                vals[3] = uint16_t(val & 0xfff);
+            }
+            else {
+                vals[2] = uint16_t(val);
+            }
+            for (unsigned reg = 0; reg < 4; reg++) {
+                if (((slot_reg >> reg) & 1) &&
+                    (!u.has_cur[reg] || u.cur[reg] != vals[reg])) {
+                    regs = uint8_t(regs | (1 << reg));
                 }
             }
-            add_writes(writes, unit, regs, vals);
         }
+        add_writes(writes, unit, regs, vals);
         finish_writes(writes);
     }
 
@@ -1983,7 +1986,17 @@ struct BCGen::DMABus {
         const auto nunits = unsigned(units.size());
         std::vector<Write> writes;
         std::vector<unsigned> sel;
+        std::vector<unsigned> unit_sel;
         size_t idx = 0;
+        // Collect the slots in `sel` (sorted) starting at `i` for the same unit
+        // into `unit_sel` and returns the index after them.
+        auto collect_unit = [&] (size_t i) {
+            unit_sel.clear();
+            auto unit = sel[i] / unit_nslots;
+            for (; i < sel.size() && sel[i] / unit_nslots == unit; i++)
+                unit_sel.push_back(sel[i]);
+            return i;
+        };
         while (true) {
             // Stop the (truncated) ramps that have ended.
             // The other ramps are ended by the event setting the end value.
@@ -2006,46 +2019,42 @@ struct BCGen::DMABus {
                 for (auto i = idx; i < events.size() && events[i].time == event_t; i++)
                     sel.push_back(events[i].slot);
                 std::sort(sel.begin(), sel.end());
-                deadline = event_t - max_lead_time(sel);
+                // Only one unit can be output at the requested time.
+                // It's the first unit with any change, which is unknown at this point,
+                // so reserve the time for any one of them.
+                int64_t max_lead = 0;
+                for (size_t i = 0; i < sel.size();) {
+                    i = collect_unit(i);
+                    max_lead = std::max(max_lead, max_lead_time(unit_sel));
+                }
+                deadline = event_t - max_lead;
             }
             if (nramps && t < deadline) {
-                // Sample the ramps, starting from `next_ramp_unit`
-                // and dropping the units from the end if the batch does not finish
+                // Sample the ramps of one unit, starting from `next_ramp_unit`,
+                // skipping the units without any change or without enough time
                 // before the deadline.
-                auto &ramp_units = scratch_units;
-                ramp_units.clear();
+                bool done = false;
+                bool changed = false;
                 for (unsigned i = 0; i < nunits; i++) {
                     auto unit = (next_ramp_unit + i) % nunits;
+                    unit_sel.clear();
                     for (unsigned j = 0; j < unit_nslots; j++) {
-                        if (slots[unit * unit_nslots + j].ramp) {
-                            ramp_units.push_back(unit);
-                            break;
+                        auto s = unit * unit_nslots + j;
+                        if (slots[s].ramp) {
+                            unit_sel.push_back(s);
                         }
                     }
-                }
-                bool done = false;
-                bool changed = true;
-                for (auto n = ramp_units.size(); n > 0; n--) {
-                    sel.clear();
-                    for (size_t i = 0; i < n; i++) {
-                        auto unit = ramp_units[i];
-                        for (unsigned j = 0; j < unit_nslots; j++) {
-                            auto s = unit * unit_nslots + j;
-                            if (slots[s].ramp) {
-                                sel.push_back(s);
-                            }
-                        }
-                    }
-                    std::sort(sel.begin(), sel.end());
+                    if (unit_sel.empty())
+                        continue;
                     // The lead time of the ramps is usually the same as the last one.
-                    auto start = plan_asap(writes, sel, t, ramp_lead, data, streambuffer);
-                    if (writes.empty()) {
-                        changed = n != ramp_units.size();
-                        break;
-                    }
+                    auto start = plan_asap(writes, unit_sel, t, units[unit].ramp_lead,
+                                           data, streambuffer);
+                    if (writes.empty())
+                        continue;
+                    changed = true;
                     if (start + total_time(writes) <= deadline) {
                         t = emit(groups, writes, start);
-                        next_ramp_unit = (ramp_units[n - 1] + 1) % nunits;
+                        next_ramp_unit = (unit + 1) % nunits;
                         done = true;
                         break;
                     }
@@ -2068,26 +2077,28 @@ struct BCGen::DMABus {
                 sel.push_back(events[idx].slot);
             }
             std::sort(sel.begin(), sel.end());
-            plan(writes, sel, event_t, data, streambuffer);
-            auto lead = lead_time(writes);
-            auto start = event_t - lead;
-            if (start < t) {
-                // Too late, output as soon as possible.
-                // Starting from the lead time for the requested time makes sure
-                // that the outputs never happen before the requested time
-                // (and that all the ramps starting at this time are sampled).
-                start = plan_asap(writes, sel, t, lead, data, streambuffer);
+            for (size_t i = 0; i < sel.size();) {
+                i = collect_unit(i);
+                plan(writes, unit_sel, event_t, data, streambuffer);
+                auto lead = lead_time(writes);
+                auto start = event_t - lead;
+                if (start < t) {
+                    // Too late, output as soon as possible.
+                    // Starting from the lead time for the requested time makes sure
+                    // that the outputs never happen before the requested time
+                    // (and that all the ramps starting at this time are sampled).
+                    start = plan_asap(writes, unit_sel, t, lead, data, streambuffer);
+                }
+                for (auto s: unit_sel)
+                    slots[s].has_pending = false;
+                // No output if there's no change,
+                // e.g. a ramp starting from the current value.
+                if (!writes.empty()) {
+                    t = emit(groups, writes, start);
+                }
             }
-            for (auto s: sel)
-                slots[s].has_pending = false;
-            if (!writes.empty()) {
-                t = emit(groups, writes, start);
-            }
-            else {
-                // No change, e.g. a ramp starting from the current value.
-                // The ramps can only be sampled after this time.
-                t = std::max(t, event_t);
-            }
+            // The ramps can only be sampled after this time.
+            t = std::max(t, event_t);
         }
         return t;
     }
@@ -2102,10 +2113,7 @@ struct BCGen::DMABus {
     std::vector<Pulse*> pulses;
     int nramps = 0;
     unsigned next_ramp_unit = 0;
-    // Lead time of the last batch of ramps.
-    int64_t ramp_lead = 0;
     std::vector<Write> scratch_writes;
-    std::vector<unsigned> scratch_units;
 };
 
 void BCGen::emit_dma(const void *data) const

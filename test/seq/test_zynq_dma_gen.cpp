@@ -155,8 +155,6 @@ struct DMADecoder {
     bool group_clock = false;
     uint32_t ttl[8] = {};
     uint16_t dds_regs[22][64] = {};
-    // The DDS's written since the last FUD on each bus.
-    std::vector<uint8_t> dds_written[2];
     int64_t t = 0;
     Decoded &res;
     const Zynq::BCGen::DDSTiming &timing;
@@ -252,19 +250,14 @@ struct DMADecoder {
             REQUIRE(addr % 2 == 0);
             dds_regs[chn][addr | 1] = uint16_t(data >> 16);
         }
-        auto &written = dds_written[bus];
-        if (std::find(written.begin(), written.end(), uint8_t(chn)) == written.end())
-            written.push_back(uint8_t(chn));
         if (fud) {
-            // The FUD is shared by all the DDS's on the bus.
+            // The FUD line is shared by the DDS's on the bus but is gated by
+            // the chip select so only the DDS being written is updated.
             auto fud_t = t + (is32 ? timing.set32_fud : timing.set16_fud) - timing.fud_to_end;
-            for (auto c: written) {
-                auto &regs = dds_regs[c];
-                res.dds_updates.push_back({fud_t, c,
-                        uint32_t(regs[0x2c >> 1]) | (uint32_t(regs[0x2e >> 1]) << 16),
-                        regs[0x32 >> 1], regs[0x30 >> 1]});
-            }
-            written.clear();
+            auto &regs = dds_regs[chn];
+            res.dds_updates.push_back({fud_t, uint8_t(chn),
+                    uint32_t(regs[0x2c >> 1]) | (uint32_t(regs[0x2e >> 1]) << 16),
+                    regs[0x32 >> 1], regs[0x30 >> 1]});
         }
         res.ends_with_wait = false;
     }
@@ -336,9 +329,11 @@ static void check_hw_rules(const Zynq::BCGen &bc_gen, const Decoded &res)
                 REQUIRE(write.t - prev->t >= dds_write_time(bc_gen.dds_timing, *prev));
                 if (!prev->fud) {
                     // The write without FUD must be followed by more writes
-                    // on the same bus without any long wait
+                    // to the same DDS without any long wait
                     // (during which the CPU commands may run).
                     REQUIRE(write.t - prev->t < 128);
+                    // The FUD only updates the DDS being written.
+                    REQUIRE(write.id == prev->id);
                 }
             }
             prev = &write;
@@ -637,8 +632,9 @@ TEST_CASE("concurrent") {
                            std::vector<double>{0, 0, 1}));
 }
 
-TEST_CASE("dds_shared_fud") {
-    // Two DDS on the same bus are updated with a single FUD.
+TEST_CASE("dds_same_bus") {
+    // Two DDS's on the same bus at the same time. The FUD only updates the DDS
+    // being written so the second one is updated as soon as possible after the first one.
     DummyHostSeq host_seq;
     Zynq::BCGen bc_gen;
     init_bc_gen(bc_gen);
@@ -653,9 +649,10 @@ TEST_CASE("dds_shared_fud") {
     REQUIRE(res.dds.size() == 2);
     REQUIRE(res.dds[0].id == 2);
     REQUIRE(!res.dds[0].is32);
-    REQUIRE(!res.dds[0].fud);
+    REQUIRE(res.dds[0].fud);
     REQUIRE(res.dds[0].data == mu(Zynq::ChnType::Amp, 0.5));
-    REQUIRE(res.dds[1].t == res.dds[0].t + timing.set16);
+    REQUIRE(res.dds[0].t == t - (timing.set16_fud - timing.fud_to_end));
+    REQUIRE(res.dds[1].t == res.dds[0].t + timing.set16_fud);
     REQUIRE(res.dds[1].id == 7);
     REQUIRE(!res.dds[1].is32);
     REQUIRE(res.dds[1].fud);
@@ -663,8 +660,16 @@ TEST_CASE("dds_shared_fud") {
     REQUIRE(res.dds_updates.size() == 2);
     REQUIRE(find_update(res, 2, t));
     REQUIRE(find_update(res, 2, t)->amp == mu(Zynq::ChnType::Amp, 0.5));
-    REQUIRE(find_update(res, 7, t));
-    REQUIRE(find_update(res, 7, t)->amp == mu(Zynq::ChnType::Amp, 0.7));
+    REQUIRE(find_update(res, 7, t + timing.set16_fud));
+    REQUIRE(find_update(res, 7, t + timing.set16_fud)->amp == mu(Zynq::ChnType::Amp, 0.7));
+
+    using Zynq::ChnType;
+    REQUIRE(extract(bc_gen, ChnType::Amp, 2) ==
+            std::make_pair(std::vector<uint64_t>{uint64_t(cycles_per_us)},
+                           std::vector<double>{Zynq::dds_amp_from_mu(mu(ChnType::Amp, 0.5))}));
+    REQUIRE(extract(bc_gen, ChnType::Amp, 7) ==
+            std::make_pair(std::vector<uint64_t>{uint64_t(cycles_per_us + timing.set16_fud)},
+                           std::vector<double>{Zynq::dds_amp_from_mu(mu(ChnType::Amp, 0.7))}));
 }
 
 TEST_CASE("dds_timing") {
@@ -714,6 +719,42 @@ static Zynq::BCGen::SeqPulse ramp_pulse(Zynq::ChnType chn_type, uint8_t chn, uin
     };
 }
 
+}
+
+TEST_CASE("dds_same_bus_unchanged") {
+    // Two DDS's on the same bus at the same time with the first one unchanged.
+    // The second one should still be updated on time.
+    using Zynq::ChnType;
+    for (bool has_ramp: {false, true}) {
+        INFO("has_ramp=" << has_ramp);
+        DummyHostSeq host_seq;
+        Zynq::BCGen bc_gen;
+        init_bc_gen(bc_gen);
+        bc_gen.len_ns = 10000;
+        host_seq.set_value<int64_t>(0, 1 * us);
+        host_seq.set_value<int64_t>(1, 3 * us);
+        host_seq.set_value<double>(2, 0.5);
+        host_seq.set_value<double>(3, 0.7);
+        host_seq.set_value<int64_t>(4, 5 * us);
+        host_seq.set_value<double>(5, 100e6);
+        bc_gen.seq_pulses.push_back(value_pulse(ChnType::Amp, 2, 1, 0, 2));
+        bc_gen.seq_pulses.push_back(value_pulse(ChnType::Amp, 2, 2, 1, 2));
+        bc_gen.seq_pulses.push_back(value_pulse(ChnType::Freq, 7, 3, 1, 5));
+        if (has_ramp) {
+            // A ramp on another DDS on the same bus filling the bus before
+            // the updates.
+            bc_gen.seq_pulses.push_back(ramp_pulse(ChnType::Amp, 5, 4, 0, 4, 2,
+                                                   [] (double in, const void*) {
+                                                       return in * 1e-7;
+                                                   }));
+        }
+        auto res = generate_dma(bc_gen, host_seq);
+        auto t0 = seq_start(res);
+        auto update7 = find_update(res, 7, t0 + 3 * cycles_per_us);
+        REQUIRE(update7);
+        REQUIRE(update7->freq == mu(ChnType::Freq, 100e6));
+        REQUIRE(chn_updates(res, 2).size() == 1);
+    }
 }
 
 TEST_CASE("dds_ramp") {
@@ -817,8 +858,8 @@ TEST_CASE("dds_ramp_freq16") {
     }
 }
 
-TEST_CASE("dds_ramp_shared_fud") {
-    // Ramps on two DDS's on the same bus are updated together.
+TEST_CASE("dds_ramp_same_bus") {
+    // Ramps on two DDS's on the same bus are updated one after another.
     DummyHostSeq host_seq;
     Zynq::BCGen bc_gen;
     init_bc_gen(bc_gen);
@@ -832,32 +873,51 @@ TEST_CASE("dds_ramp_shared_fud") {
     bc_gen.seq_pulses.push_back(ramp_pulse(Zynq::ChnType::Freq, 1, 1, 0, 2, 1, freq_ramp));
     bc_gen.seq_pulses.push_back(ramp_pulse(Zynq::ChnType::Amp, 2, 2, 0, 2, 3, amp_ramp));
     auto res = generate_dma(bc_gen, host_seq);
-    auto start = seq_start(res) + cycles_per_us;
+    auto &timing = bc_gen.dds_timing;
+    auto t0 = seq_start(res);
+    auto start = t0 + cycles_per_us;
     auto end = start + 20 * cycles_per_us;
     auto updates1 = chn_updates(res, 1);
     auto updates2 = chn_updates(res, 2);
     REQUIRE(updates1.size() > 10);
+    REQUIRE(updates2.size() > 10);
+    // DDS 1 (32-bit frequency write) first and then DDS 2 (16-bit amplitude write)
+    // at both the start and the end of the ramps.
     REQUIRE(updates1.front().t == start);
-    REQUIRE(updates2.front().t == start);
+    REQUIRE(updates2.front().t == start + timing.set16_fud);
     REQUIRE(updates1.back().t == end);
-    REQUIRE(updates2.back().t == end);
+    REQUIRE(updates2.back().t == end + timing.set16_fud);
     REQUIRE(updates1.back().freq == mu(Zynq::ChnType::Freq, 100e6));
     REQUIRE(updates2.back().amp == mu(Zynq::ChnType::Amp, 0.5));
-    // Every FUD updates both DDS's
-    REQUIRE(updates1.size() == updates2.size());
-    for (size_t i = 0; i < updates1.size(); i++) {
-        REQUIRE(updates1[i].t == updates2[i].t);
-        if (i + 1 < updates1.size()) {
-            auto t = double(updates1[i].t - start) * ps_per_cycle;
-            REQUIRE(updates1[i].freq == mu(Zynq::ChnType::Freq, freq_ramp(t, nullptr)));
-            REQUIRE(updates2[i].amp == mu(Zynq::ChnType::Amp, amp_ramp(t, nullptr)));
+    // The ramps are sampled at the time of their own update.
+    for (size_t i = 0; i + 1 < updates1.size(); i++) {
+        auto t = double(updates1[i].t - start) * ps_per_cycle;
+        REQUIRE(updates1[i].freq == mu(Zynq::ChnType::Freq, freq_ramp(t, nullptr)));
+    }
+    for (size_t i = 0; i + 1 < updates2.size(); i++) {
+        auto t = double(updates2[i].t - start) * ps_per_cycle;
+        REQUIRE(updates2[i].amp == mu(Zynq::ChnType::Amp, amp_ramp(t, nullptr)));
+    }
+    // Each write updates one DDS.
+    REQUIRE(res.dds.size() == updates1.size() + updates2.size());
+    for (size_t i = 0; i < res.dds.size(); i++) {
+        auto &write = res.dds[i];
+        INFO("Write " << i << " at " << write.t - start);
+        REQUIRE(write.fud);
+        if (i == 0)
+            continue;
+        auto &prev = res.dds[i - 1];
+        // Alternating and back to back while the ramps are running
+        // (other than right before the end, where the time for the end values
+        // is reserved and only the shorter write may fit).
+        if (write.t < end - cycles_per_us) {
+            REQUIRE(write.id != prev.id);
+            REQUIRE(write.t == prev.t + dds_write_time(timing, prev));
         }
     }
-    // One FUD for both
-    size_t nfud = 0;
-    for (auto &write: res.dds)
-        nfud += write.fud;
-    REQUIRE(nfud == updates1.size());
+
+    check_extract_dds(bc_gen, res, t0, 1);
+    check_extract_dds(bc_gen, res, t0, 2);
 }
 
 TEST_CASE("dds_ramp+fixed") {
@@ -1136,6 +1196,33 @@ TEST_CASE("extract_ttl_merge") {
     REQUIRE(extract_raw(8, -1) == Vals{{0, 10, 15}, {1, 1, 0}});
 }
 
+TEST_CASE("extract_dds_fud") {
+    // The FUD only updates the DDS being written.
+    using namespace Zynq::DMA::Inst_v0;
+    using ChnType = Zynq::ChnType;
+    Zynq::BCGen::DDSTiming timing{24, 32, 48, 56, 8};
+    std::vector<uint8_t> code;
+    // t = 0: amplitude of DDS 1 without FUD
+    push_inst<DDSSet16>(code, 0, 1, 0, 0x32 >> 1, 0x123);
+    push_inst<Wait1>(code, 23);
+    // t = 24: amplitude of DDS 2 with FUD (at 48)
+    push_inst<DDSSet16>(code, 0, 2, 1, 0x32 >> 1, 0x456);
+    push_inst<Wait1>(code, 31);
+    // t = 56: phase of DDS 1 with FUD (at 80), also updating the amplitude
+    push_inst<DDSSet16>(code, 0, 1, 1, 0x30 >> 1, 0x4000);
+    push_inst<Wait1>(code, 31);
+
+    auto extract_raw = [&] (ChnType type, uint8_t num) {
+        return Zynq::DMA::extract_values(code, 0, type, num, -1, timing);
+    };
+    using Vals = std::pair<std::vector<uint64_t>,std::vector<double>>;
+    REQUIRE(extract_raw(ChnType::Amp, 1) == Vals{{80}, {Zynq::dds_amp_from_mu(0x123)}});
+    REQUIRE(extract_raw(ChnType::Phase, 1) ==
+            Vals{{80}, {Zynq::dds_phase_from_mu(0x4000) * 360}});
+    REQUIRE(extract_raw(ChnType::Amp, 2) == Vals{{48}, {Zynq::dds_amp_from_mu(0x456)}});
+    REQUIRE(extract_raw(ChnType::Phase, 2).first.empty());
+}
+
 TEST_CASE("dds_ramp_vector") {
     DummyHostSeq host_seq;
     Zynq::BCGen bc_gen;
@@ -1264,9 +1351,11 @@ TEST_CASE("stress") {
     // Fixed values
     REQUIRE(check_update(15, pulse_t(4)).freq == mu(ChnType::Freq, 30e6));
     REQUIRE(check_update(1, pulse_t(5)).phase == mu(ChnType::Phase, 0.3));
-    // Two DDS's on the same bus at the same time with one FUD
-    REQUIRE(check_update(6, pulse_t(6)).amp == mu(ChnType::Amp, 0.6));
+    // Two DDS's on the same bus at the same time,
+    // the first one on time and the second one right after.
     REQUIRE(check_update(1, pulse_t(6)).amp == mu(ChnType::Amp, 0.9));
+    REQUIRE(check_update(6, pulse_t(6) + bc_gen.dds_timing.set16_fud).amp ==
+            mu(ChnType::Amp, 0.6));
     REQUIRE(check_update(12, pulse_t(7)).phase == mu(ChnType::Phase, 0.3));
     // End of the ramps
     REQUIRE(check_update(4, pulse_t(2) + 7 * cycles_per_us).amp == mu(ChnType::Amp, 0.9));
@@ -1323,15 +1412,15 @@ TEST_CASE("dds_late") {
     bc_gen.len_ns = 30000;
     host_seq.set_value<int64_t>(0, 1 * us);
     host_seq.set_value<double>(1, 10e6);
-    host_seq.set_value<int64_t>(2, 1 * us + 80 * ps_per_cycle);
+    host_seq.set_value<int64_t>(2, 1 * us + 20 * ps_per_cycle);
     host_seq.set_value<double>(3, 20e6);
     host_seq.set_value<int64_t>(4, 5 * us);
     host_seq.set_value<int64_t>(5, 1 * us + 10 * ps_per_cycle);
     using Zynq::ChnType;
     auto ramp = [] (double in, const void*) { return 1e6 + in * 5; };
     bc_gen.seq_pulses.push_back(value_pulse(ChnType::Freq, 1, 1, 0, 1));
-    // A value and the start of a ramp on the same bus 80 cycles later,
-    // which can't be done on time with the ramp.
+    // A value and the start of a ramp on the same bus 20 cycles later,
+    // which can't be done on time.
     bc_gen.seq_pulses.push_back(value_pulse(ChnType::Freq, 2, 2, 2, 3));
     bc_gen.seq_pulses.push_back(ramp_pulse(ChnType::Freq, 3, 3, 2, 4, 1, ramp));
     // Two DAC outputs at the same time and another one shortly after
@@ -1341,20 +1430,21 @@ TEST_CASE("dds_late") {
     auto res = generate_dma(bc_gen, host_seq);
     auto &timing = bc_gen.dds_timing;
     auto t1 = seq_start(res) + cycles_per_us;
-    auto t2 = t1 + 80;
+    auto t2 = t1 + 20;
     REQUIRE(find_update(res, 1, t1));
     auto updates2 = chn_updates(res, 2);
     auto updates3 = chn_updates(res, 3);
     REQUIRE(updates2.size() == 1);
-    // Right after the previous write, with one FUD for both.
-    auto t_late = t1 + timing.fud_to_end + timing.set32 +
-        (timing.set32_fud - timing.fud_to_end);
-    REQUIRE(t_late > t2);
-    REQUIRE(updates2[0].t == t_late);
+    // Right after the previous write
+    auto t_late2 = t1 + timing.fud_to_end + (timing.set32_fud - timing.fud_to_end);
+    REQUIRE(t_late2 > t2);
+    REQUIRE(updates2[0].t == t_late2);
     REQUIRE(updates2[0].freq == mu(ChnType::Freq, 20e6));
-    REQUIRE(updates3[0].t == t_late);
+    // And then the other DDS
+    auto t_late3 = t_late2 + timing.set32_fud;
+    REQUIRE(updates3[0].t == t_late3);
     REQUIRE(updates3[0].freq == mu(ChnType::Freq,
-                                   ramp(double(t_late - t2) * ps_per_cycle, nullptr)));
+                                   ramp(double(t_late3 - t2) * ps_per_cycle, nullptr)));
     for (size_t i = 0; i + 1 < updates3.size(); i++) {
         REQUIRE(updates3[i].freq == mu(ChnType::Freq,
                                        ramp(double(updates3[i].t - t2) * ps_per_cycle,
@@ -1421,9 +1511,26 @@ TEST_CASE("dds_ramp_truncated") {
     REQUIRE(updates1.back().t == cut);
     REQUIRE(updates1.back().freq == mu(ChnType::Freq, 100e6));
     check_ramp(1, start, cut, ramp1, false);
-    // No update for the end of the first ramp of DDS 2
-    REQUIRE(find_update(res, 2, cut));
-    REQUIRE(find_update(res, 2, cut)->freq == mu(ChnType::Freq, 50e6));
+    // DDS 2 is updated right after DDS 1 at the cut with the value of the second ramp
+    // (no update for the end of the first ramp).
+    auto &timing = bc_gen.dds_timing;
+    auto bus0 = bus_writes(res, 0);
+    auto fud_time = [&] (const DDSWrite &write) {
+        return write.t + dds_write_time(timing, write) - timing.fud_to_end;
+    };
+    auto it = std::find_if(bus0.begin(), bus0.end(), [&] (auto &write) {
+        return write.id == 1 && write.fud && fud_time(write) == cut;
+    });
+    REQUIRE(it != bus0.end());
+    REQUIRE(it + 1 != bus0.end());
+    auto &next = *(it + 1);
+    REQUIRE(next.id == 2);
+    REQUIRE(next.fud);
+    REQUIRE(next.t == it->t + dds_write_time(timing, *it));
+    auto cut2 = fud_time(next);
+    REQUIRE(find_update(res, 2, cut2));
+    REQUIRE(find_update(res, 2, cut2)->freq ==
+            mu(ChnType::Freq, ramp2(double(cut2 - cut) * ps_per_cycle, nullptr)));
     check_ramp(2, start, cut, ramp1, false);
     check_ramp(2, cut, cut + 2 * cycles_per_us, ramp2, false);
     REQUIRE(chn_updates(res, 2).back().t == cut + 2 * cycles_per_us);

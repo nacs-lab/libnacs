@@ -256,23 +256,22 @@ struct ValueCollector {
             set_reg(chn, uint8_t(addr | 1), uint16_t(data >> 16));
         if (!fud)
             return;
-        // All the DDS's on the bus written since the last FUD are updated at the FUD.
+        // The FUD line is shared by all the DDS's on the bus but is gated by
+        // the chip select so only the DDS being written is updated.
+        auto w = written[chn];
+        written[chn] = 0;
+        if (chn != num)
+            return;
         auto fud_t = t + (is32 ? timing.set32_fud : timing.set16_fud) - timing.fud_to_end;
-        for (unsigned c = bus * 11; c < unsigned(bus * 11 + 11); c++) {
-            auto w = written[c];
-            written[c] = 0;
-            if (c != num)
-                continue;
-            auto &r = regs[c];
-            if (type == ChnType::Freq && (w & 1)) {
-                record(fud_t, dds_freq_from_mu(uint32_t(r[0]) | (uint32_t(r[1]) << 16)));
-            }
-            else if (type == ChnType::Phase && (w & 2)) {
-                record(fud_t, dds_phase_from_mu(r[2]) * 360); // in degrees
-            }
-            else if (type == ChnType::Amp && (w & 4)) {
-                record(fud_t, dds_amp_from_mu(r[3] & 0xfff));
-            }
+        auto &r = regs[chn];
+        if (type == ChnType::Freq && (w & 1)) {
+            record(fud_t, dds_freq_from_mu(uint32_t(r[0]) | (uint32_t(r[1]) << 16)));
+        }
+        else if (type == ChnType::Phase && (w & 2)) {
+            record(fud_t, dds_phase_from_mu(r[2]) * 360); // in degrees
+        }
+        else if (type == ChnType::Amp && (w & 4)) {
+            record(fud_t, dds_amp_from_mu(r[3] & 0xfff));
         }
     }
     void inst(Inst_v0::DDSSet16 inst)
