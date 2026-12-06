@@ -247,7 +247,7 @@ void HostSeq::update_global_value(uint32_t i)
     assert(i < nglobal_vals);
     auto age = m_ages[nglobals + i];
     for (auto dep_idx: depends[i]) {
-        assert(dep_idx < nglobal_vals);
+        assert(dep_idx < nglobals);
         if (m_ages[dep_idx] > age) {
             global_evals[i](values.data());
             m_ages[nglobals + i] = m_cur_age;
